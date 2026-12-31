@@ -26,6 +26,8 @@ Normal sleep comes back when you:
 - quit the app
 - drop below 20% on battery
 
+While the battery is that low, the tile says **Battery low** and will not turn on until you plug in.
+
 Keep the Mac somewhere ventilated while it is on, not in a bag.
 
 ## Remove it

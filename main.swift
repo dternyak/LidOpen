@@ -1,6 +1,7 @@
 import Cocoa
 import SwiftUI
 import IOKit
+import IOKit.ps
 
 // Click the desktop tile or the menu bar cup: on = Mac stays on with the lid shut.
 //
@@ -47,6 +48,20 @@ func sleepDisabled() -> Bool {
     return (v?.takeRetainedValue() as? Bool) ?? false
 }
 
+// Same rule as the watchdog: on battery and under the cutoff, lid sleep stays normal.
+let cutoff = 20
+func batteryLow() -> Bool {
+    guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+          let list = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef] else { return false }
+    for ps in list {
+        guard let d = IOPSGetPowerSourceDescription(info, ps)?.takeUnretainedValue() as? [String: Any],
+              d[kIOPSTypeKey] as? String == kIOPSInternalBatteryType,
+              let now = d[kIOPSCurrentCapacityKey] as? Int, let max = d[kIOPSMaxCapacityKey] as? Int, max > 0 else { continue }
+        return d[kIOPSPowerSourceStateKey] as? String == kIOPSBatteryPowerValue && now * 100 / max < cutoff
+    }
+    return false
+}
+
 @discardableResult
 func run(_ path: String, _ args: [String]) -> Bool {
     let p = Process()
@@ -90,7 +105,7 @@ enum Power {
         mine() { [ "$(/bin/cat "$f" 2>/dev/null)" = "$me" ]; }
         while mine && /bin/kill -0 $me 2>/dev/null; do
           b=$(/usr/bin/pmset -g batt); p=$(echo "$b" | /usr/bin/grep -Eo '[0-9]+%' | /usr/bin/head -1 | /usr/bin/tr -d %)
-          case "$b" in *"'Battery Power'"*) if [ "${p:-100}" -lt 20 ]; then low=1; break; fi;; esac
+          case "$b" in *"'Battery Power'"*) if [ "${p:-100}" -lt \(cutoff) ]; then low=1; break; fi;; esac
           /bin/sleep 2
         done
         # Give a relaunched copy time to take over before restoring sleep.
@@ -110,7 +125,7 @@ enum Power {
     }
 }
 
-enum Phase { case off, turningOn, approving, on, turningOff, failed }
+enum Phase { case off, low, turningOn, approving, on, turningOff, failed }
 
 class Model: ObservableObject {
     @Published var phase = Phase.off
@@ -119,9 +134,13 @@ class Model: ObservableObject {
     var busy: Bool { phase == .turningOn || phase == .approving || phase == .turningOff }
     var lit: Bool { phase == .on || phase == .turningOn }
 
+    static func current() -> Phase { sleepDisabled() ? .on : batteryLow() ? .low : .off }
+
     func toggle() {
         if busy { return }
         let want = phase != .on
+        // The watchdog would undo it within seconds, so say why instead.
+        if want && batteryLow() { phase = .low; return }
         phase = want ? .turningOn : .turningOff
         DispatchQueue.global(qos: .userInitiated).async {
             var ok = Power.set(want)
@@ -134,10 +153,10 @@ class Model: ObservableObject {
                 for _ in 0..<40 where sleepDisabled() != want { usleep(25_000) }
             }
             DispatchQueue.main.async {
-                if ok { self.phase = sleepDisabled() ? .on : .off; return }
+                if ok { self.phase = Model.current(); return }
                 self.phase = .failed
                 DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
-                    if self.phase == .failed { self.phase = sleepDisabled() ? .on : .off }
+                    if self.phase == .failed { self.phase = Model.current() }
                 }
             }
         }
@@ -145,7 +164,7 @@ class Model: ObservableObject {
 
     func sync() {
         if busy || phase == .failed { return }
-        let real: Phase = sleepDisabled() ? .on : .off
+        let real = Model.current()
         if real != phase { phase = real }
     }
 }
@@ -155,6 +174,7 @@ struct Tile: View {
     var title: String {
         switch m.phase {
         case .off: return "Lid sleep"
+        case .low: return "Battery low"
         case .turningOn: return "Turning on"
         case .approving: return "Waiting"
         case .on: return "Staying on"
@@ -165,6 +185,7 @@ struct Tile: View {
     var detail: String {
         switch m.phase {
         case .off: return "Sleeps when shut"
+        case .low: return "Plug in to turn on"
         case .turningOn, .turningOff: return "One moment"
         case .approving: return "Approve once"
         case .on: return "Safe to shut the lid"
@@ -312,7 +333,7 @@ class App: NSObject, NSApplicationDelegate {
         img?.isTemplate = true
         item.button?.image = img
         item.button?.appearsDisabled = p == .turningOn || p == .turningOff || p == .approving
-        item.button?.toolTip = on ? "Staying on with the lid shut" : "Sleeps when shut"
+        item.button?.toolTip = on ? "Staying on with the lid shut" : p == .low ? "Battery low. Plug in to turn on" : "Sleeps when shut"
     }
 
     @objc func click() {
